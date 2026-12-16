@@ -6,6 +6,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 
 ## Unreleased
 
+## 1.5.0 - 2026-12-16
+
 ### Changed
 
 - The default mail throttle gives a slot back when the transport fails: a typed mail the mailer refused no longer
