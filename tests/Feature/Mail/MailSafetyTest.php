@@ -5,6 +5,7 @@ declare(strict_types=1);
 use Carbon\CarbonImmutable;
 use Illuminate\Cache\RateLimiter;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Notifications\ChannelManager;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Notification;
 use Illuminate\Support\Facades\Route;
@@ -37,6 +38,7 @@ use RoundlyConsulting\Notifications\Support\NullSuppressionList;
 use RoundlyConsulting\Notifications\Support\TypeRegistry;
 use RoundlyConsulting\Notifications\Tests\Fixtures\App\Mail\ListedSuppressions;
 use RoundlyConsulting\Notifications\Tests\Fixtures\App\Mail\RecordingThrottle;
+use RoundlyConsulting\Notifications\Tests\Fixtures\App\Mail\RefundingThrottle;
 use RoundlyConsulting\Notifications\Tests\Fixtures\App\Models\PlainAccount;
 use RoundlyConsulting\PackageToolkit\Exceptions\InvalidConfigurationException;
 use RoundlyConsulting\PackageToolkit\Exceptions\PackageToolkitException;
@@ -48,6 +50,8 @@ beforeEach(function (): void {
     ListedSuppressions::$asked = [];
     RecordingThrottle::$attempts = [];
     RecordingThrottle::$until = null;
+    RefundingThrottle::$attempts = [];
+    RefundingThrottle::$refunds = [];
     Notifications::define('news.posted')->title(fn (): string => 'News')->register();
 });
 
@@ -59,6 +63,24 @@ function safetyDelivery(): NotificationDelivery
 function recipientRateKey(Model $recipient): string
 {
     return 'notifications:mail:recipient:'.Keys::digest(ModelRefs::identity($recipient));
+}
+
+/**
+ * A mail channel whose transport is down, until `restoreMailTransport()`.
+ */
+function downMailTransport(): void
+{
+    app()->forgetInstance(ChannelManager::class);
+    Notification::clearResolvedInstance(ChannelManager::class);
+    $manager = app(ChannelManager::class);
+    $manager->extend('mail', fn () => new class
+    {
+        public function send(): never
+        {
+            throw new RuntimeException('transport down');
+        }
+    });
+    Notification::swap($manager);
 }
 
 function rateLimited(int $perRecipient = 1, string $whenLimited = 'defer'): void
@@ -345,6 +367,80 @@ it('gives back the recipient count when the context cap refuses', function (): v
         ->and($throttle->attempt(new MailAttempt($user, $type, null, 3)))->toBeNull();
 
     expect(app(RateLimiter::class)->attempts(recipientRateKey($user)))->toBe(1);
+});
+
+/**
+ * Owner Q10 (2026-12-16): a send the transport refused spends no rate limit, as in the Rust
+ * twin — the retry goes out on time instead of waiting for a window the failure used up.
+ */
+it('gives the slot back when the transport fails', function (): void {
+    rateLimited(perRecipient: 1);
+    config()->set('notifications.mail.rate_limit.per_context.max', 1);
+    $user = user();
+    downMailTransport();
+
+    Notifications::send('news.posted', null, $user, context: 'workspace-1');
+
+    $delivery = safetyDelivery();
+    expect($delivery->status)->toBe(DeliveryStatus::Pending)
+        ->and($delivery->attempts)->toBe(1)
+        ->and(app(RateLimiter::class)->attempts(recipientRateKey($user)))->toBe(0)
+        ->and(app(RateLimiter::class)->attempts('notifications:mail:context:'.Keys::digest((string) $delivery->context_key)))->toBe(0);
+
+    Notification::fake();
+    at('2026-11-09 10:01:00');
+    Notifications::sweep();
+
+    Notification::assertSentToTimes($user, TypedMailNotification::class, 1);
+    expect($delivery->refresh()->status)->toBe(DeliveryStatus::Sent)
+        ->and(app(RateLimiter::class)->attempts(recipientRateKey($user)))->toBe(1);
+});
+
+it('refunds a host throttle that takes refunds, with the attempt it counted', function (): void {
+    config()->set('notifications.mail.rate_limit.enabled', 'on');
+    config()->set('notifications.mail.rate_limit.throttle', RefundingThrottle::class);
+    downMailTransport();
+
+    Notifications::send('news.posted', null, user());
+
+    expect(RefundingThrottle::$attempts)->toHaveCount(1)
+        ->and(RefundingThrottle::$refunds)->toBe(RefundingThrottle::$attempts);
+});
+
+it('refunds nothing for a mail that went out or never reached the transport', function (): void {
+    config()->set('notifications.mail.rate_limit.enabled', 'on');
+    config()->set('notifications.mail.rate_limit.throttle', RefundingThrottle::class);
+    $user = user();
+
+    Notifications::send('news.posted', null, $user);
+    ListedSuppressions::$suppressed = [$user->email];
+    config()->set('notifications.mail.suppression_list', ListedSuppressions::class);
+    Notifications::send('news.posted', null, $user, ['n' => 2]);
+
+    expect(RefundingThrottle::$attempts)->toHaveCount(1)
+        ->and(RefundingThrottle::$refunds)->toBe([]);
+});
+
+it('keeps the count of a host throttle that takes no refunds', function (): void {
+    config()->set('notifications.mail.rate_limit.enabled', 'on');
+    config()->set('notifications.mail.rate_limit.throttle', RecordingThrottle::class);
+    downMailTransport();
+
+    Notifications::send('news.posted', null, user());
+
+    expect(RecordingThrottle::$attempts)->toHaveCount(1)
+        ->and(safetyDelivery()->status)->toBe(DeliveryStatus::Pending);
+});
+
+it('gives back nothing for an urgent mail, which was never counted', function (): void {
+    rateLimited(perRecipient: 1);
+    $user = user();
+    $type = app(TypeRegistry::class)->find('security.alert');
+    $throttle = app(DefaultMailThrottle::class);
+
+    $throttle->refund(new MailAttempt($user, $type, null, 1));
+
+    expect(app(RateLimiter::class)->attempts(recipientRateKey($user)))->toBe(0);
 });
 
 it('defers only a row that is still being sent', function (): void {

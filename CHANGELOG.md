@@ -4,6 +4,15 @@ All notable changes to `notifications-for-laravel` are documented in this file. 
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Changed
+
+- The default mail throttle gives a slot back when the transport fails: a typed mail the mailer refused no longer
+  counts against `rate_limit.per_recipient` / `per_context`, so its retry isn't held for a window the failure used
+  up. A host throttle opts in through the new `Contracts\RefundsMailAttempts` (`refund(MailAttempt)`, asked with the
+  attempt it counted); one without it keeps the count as before. Same rule as the Rust twin.
+
 ## 1.4.0 - 2026-11-15
 
 ### Added

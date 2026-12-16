@@ -8,6 +8,7 @@ use Carbon\CarbonImmutable;
 use Illuminate\Notifications\AnonymousNotifiable;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Notification;
+use RoundlyConsulting\Notifications\Contracts\RefundsMailAttempts;
 use RoundlyConsulting\Notifications\Contracts\ResolvesTimezone;
 use RoundlyConsulting\Notifications\Contracts\ThrottlesMail;
 use RoundlyConsulting\Notifications\DataTransferObjects\MailAttempt;
@@ -41,7 +42,8 @@ use Throwable;
  * sending`), so a retried or re-dispatched job, or a second scheduler, sends nothing. Before
  * sending it re-checks the recipient, type, subject, access, mutes and quiet hours, and resolves
  * the address itself (Laravel's mail channel returns silently on a null route). Last, the
- * SuppressionList and (when on) the ThrottlesMail rate limit are asked.
+ * SuppressionList and (when on) the ThrottlesMail rate limit are asked; a send the transport
+ * refuses is refunded to a throttle that implements RefundsMailAttempts.
  *
  * @internal
  */
@@ -131,6 +133,10 @@ final readonly class DeliverMailAction
             return;
         }
 
+        // The throttle that counted this mail, and what it counted: given back when the
+        // transport refuses the mail, so only mail that went out spends the rate limit.
+        $counted = null;
+
         try {
             $suppressed = MailSuppression::suppressed($recipient, $address);
 
@@ -142,11 +148,17 @@ final readonly class DeliverMailAction
                 return;
             }
 
-            if (NotificationsConfig::rateLimitEnabled()
-                && ($until = app(ThrottlesMail::class)->attempt(new MailAttempt($recipient, $type, $delivery->context_key, $id))) !== null) {
-                self::limited($delivery, $until);
+            if (NotificationsConfig::rateLimitEnabled()) {
+                $throttle = app(ThrottlesMail::class);
+                $attempt = new MailAttempt($recipient, $type, $delivery->context_key, $id);
 
-                return;
+                if (($until = $throttle->attempt($attempt)) !== null) {
+                    self::limited($delivery, $until);
+
+                    return;
+                }
+
+                $counted = [$throttle, $attempt];
             }
 
             if ($address === true) {
@@ -162,6 +174,7 @@ final readonly class DeliverMailAction
             }
         } catch (Throwable $exception) {
             report($exception);
+            self::refund($counted);
             self::retryOrFail($delivery);
 
             return;
@@ -187,6 +200,25 @@ final readonly class DeliverMailAction
 
         if (DeliveryStates::defer($delivery, $until)) {
             Event::dispatch(new NotificationMailThrottled($delivery->refresh(), $until, deferred: true));
+        }
+    }
+
+    /**
+     * Give a refused mail's count back to a throttle that takes refunds. A failing refund is
+     * reported, never thrown: the delivery still retries.
+     *
+     * @param  array{ThrottlesMail, MailAttempt}|null  $counted
+     */
+    private static function refund(?array $counted): void
+    {
+        if ($counted === null || ! $counted[0] instanceof RefundsMailAttempts) {
+            return;
+        }
+
+        try {
+            $counted[0]->refund($counted[1]);
+        } catch (Throwable $exception) {
+            report($exception);
         }
     }
 
